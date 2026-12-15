@@ -191,10 +191,12 @@ bool set_payload_autoload(const std::string &name, bool enabled) {
   if (payload_pid(name, proc_list()) <= 0) {
     std::string message;
 
-    if (!set_payload_running(name, 1, message))
+    if (!set_payload_running(name, 1, message)) {
       hen_log(WARN,
               "[Payload] Autoload switched on for %s but it did not start (%s)",
               name.c_str(), message.c_str());
+      notify("%s: %s", name.c_str(), message.c_str());
+    }
   }
 
   return true;
@@ -331,6 +333,10 @@ static pid_t payload_pid(const std::string &name,
                          const std::vector<process_info> &processes) {
   const std::string path = pid_path(name);
 
+  // An unavailable process snapshot is not evidence that a payload exited.
+  if (processes.empty())
+    return -1;
+
   int fd = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
 
   if (fd < 0)
@@ -380,6 +386,11 @@ static int record_payload(const std::string &name, pid_t pid) {
 
 static pid_t launch_image(const uint8_t *data, size_t size,
                           std::string &message) {
+  if (find_proc_by_name("elfldr.elf") <= 0 || !port_open(ELFLDR_PORT)) {
+    message = "Turn on ELF Loader in the toolbox to start payloads";
+    return -1;
+  }
+
   pid_t pid = -1;
 
   if (is_self_header(data, size) ||
@@ -524,10 +535,30 @@ static bool switch_payload(const std::string &name, int wanted,
     return false;
   }
 
-  pid_t pid = payload_pid(name, proc_list());
+  const auto processes = proc_list();
+  if (processes.empty()) {
+    message = "Process list temporarily unavailable; try again";
+    return false;
+  }
+
+  pid_t pid = payload_pid(name, processes);
   bool start = wanted < 0 ? pid <= 0 : wanted != 0;
 
   if (!start) {
+    if (pid > 0) {
+      const auto current = get_process(pid);
+      bool same = false;
+
+      for (const auto &previous : processes)
+        if (previous.process_id == pid && same_instance(previous, current))
+          same = true;
+
+      if (!same) {
+        message = "Payload process changed; try again";
+        return false;
+      }
+    }
+
     if (pid > 0 && kill(pid, SIGKILL) && errno != ESRCH) {
       hen_log(ERROR, "[Payload] Could not stop %s (PID %d): errno=%d",
               name.c_str(), (int)pid, errno);
@@ -536,7 +567,9 @@ static bool switch_payload(const std::string &name, int wanted,
     }
 
     for (unsigned i = 0; pid > 0 && i < 20; ++i) {
-      pid = payload_pid(name, proc_list());
+      const auto current = proc_list();
+      if (!current.empty())
+        pid = payload_pid(name, current);
 
       if (pid > 0)
         usleep(50000);
@@ -577,6 +610,11 @@ static bool switch_payload(const std::string &name, int wanted,
 
   if (recorded)
     hen_log(PASS, "[Payload] Started %s pid=%d", name.c_str(), pid);
+  else {
+    hen_log(INFO, "[Payload] %s exited before its process could be recorded",
+            name.c_str());
+    notify("%s ran and finished", name.c_str());
+  }
 
   message = recorded ? "1" : "0";
 
@@ -592,7 +630,8 @@ bool set_payload_running(const std::string &name, int wanted,
     return true;
 
   for (unsigned i = 0; i < 20; ++i) {
-    if (payload_pid(name, proc_list()) > 0) {
+    const auto current = proc_list();
+    if (current.empty() || payload_pid(name, current) > 0) {
       usleep(50000);
       continue;
     }
