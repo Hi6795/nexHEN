@@ -1040,6 +1040,40 @@ bool toggle_cheat(size_t index) {
 
   fix_master_dependent(pid, base, entry, index);
 
+  // Validate every patch before modifying any bytes. A successful write is
+  // not proof that the cheat belongs to this executable revision.
+  for (const cheat_patch &patch : entry.patches) {
+    const bool absolute = ps2 || patch.absolute;
+    const auto &expected = enable ? patch.off : patch.on;
+    const auto &replacement = enable ? patch.on : patch.off;
+
+    if (expected.empty() || expected.size() != replacement.size() ||
+        (!absolute && patch.offset > UINTPTR_MAX - base)) {
+      hen_log(FAIL, "[Cheats] Invalid patch for %s", entry.name.c_str());
+      notify("Cheat does not match this game version");
+      pt_detach(pid, 0);
+      return false;
+    }
+
+    const uintptr_t addr = absolute ? patch.offset : base + patch.offset;
+    if (!addr || expected.size() - 1 > UINTPTR_MAX - addr) {
+      hen_log(FAIL, "[Cheats] Invalid address for %s", entry.name.c_str());
+      notify("Cheat does not match this game version");
+      pt_detach(pid, 0);
+      return false;
+    }
+
+    std::vector<uint8_t> actual(expected.size());
+    if (pt_copyout(pid, addr, actual.data(), actual.size()) != 0 ||
+        actual != expected) {
+      hen_log(FAIL, "[Cheats] Refusing %s: original bytes differ at 0x%lx",
+              entry.name.c_str(), (unsigned long)addr);
+      notify("Cheat does not match this game version");
+      pt_detach(pid, 0);
+      return false;
+    }
+  }
+
   for (cheat_patch &patch : entry.patches) {
     uintptr_t addr =
         (ps2 || patch.absolute) ? patch.offset : base + patch.offset;
