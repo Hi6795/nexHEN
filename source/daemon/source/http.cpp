@@ -164,8 +164,8 @@ static const sce_http_api *sce_http_client() {
   if (attempted)
     return ready ? &api : nullptr;
 
-  attempted = true;
-
+  // Module discovery can fail during startup. Retry discovery until all
+  // required exports exist, but never repeat partially allocated contexts.
   static const struct {
     uint32_t id;
     const char *name;
@@ -180,11 +180,13 @@ static const sce_http_api *sce_http_client() {
 
   for (unsigned i = 0; i < 4; ++i) {
     uint32_t handle = 0;
-    int rc = sceSysmoduleLoadModuleInternal(modules[i].id);
+    if (kernel_dynlib_handle(getpid(), modules[i].name, &handle)) {
+      int rc = sceSysmoduleLoadModuleInternal(modules[i].id);
 
-    if (rc)
-      hen_log(WARN, "[HTTP] sysmodule 0x%x did not load (0x%x)", modules[i].id,
-              (unsigned)rc);
+      if (rc)
+        hen_log(WARN, "[HTTP] sysmodule 0x%x did not load (0x%x)", modules[i].id,
+                (unsigned)rc);
+    }
 
     if (!kernel_dynlib_handle(getpid(), modules[i].name, &handle))
       handles[i] = (int)handle;
@@ -196,6 +198,21 @@ static const sce_http_api *sce_http_client() {
   int net = handles[0];
   int ssl = handles[2];
   int http = handles[3];
+
+#ifdef __ORBIS__
+  // Some PS4 builds do not expose sceSslInit after sysmodule loading.
+  // Resolve the system module explicitly rather than disabling HTTPS.
+  if (!resolve_sdk_export(ssl, "sceSslInit", nullptr)) {
+    for (const char *path : {"/system/common/lib/libSceSsl.sprx",
+                             "libSceSsl.sprx"}) {
+      const int loaded = sceKernelLoadStartModule(path, 0, nullptr, 0, 0, 0);
+      if (loaded >= 0 && resolve_sdk_export(loaded, "sceSslInit", nullptr)) {
+        ssl = loaded;
+        break;
+      }
+    }
+  }
+#endif
 
   if (!resolve_sdk_function(net, "sceNetInit", api.net_init, "HTTP") ||
       !resolve_sdk_function(net, "sceNetPoolCreate", api.net_pool_create, "HTTP") ||
@@ -227,6 +244,7 @@ static const sce_http_api *sce_http_client() {
   resolve_sdk_function(http, "sceHttpSetRecvTimeOut", api.recv_timeout);
   resolve_sdk_function(http, "sceHttpsLoadCert", api.load_cert);
 
+  attempted = true;
   api.net_init();
 
   int pool = api.net_pool_create(NAME, SCE_NET_POOL_SIZE, 0);
