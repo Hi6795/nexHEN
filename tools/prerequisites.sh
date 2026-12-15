@@ -74,6 +74,15 @@ SHSRV_REPO="${SHSRV_REPO:-ps-payload-dev/shsrv}"
 RPCSRV_REPO="${RPCSRV_REPO:-ps-payload-dev/rpcsrv}"
 KSTUFF_NG_REPO="EchoStretch/kstuff-ng"
 
+# Known compatible pre-rename revisions reported in upstream issue #100.
+# Override explicitly when migrating to a new dependency artifact contract.
+ELFLDR_REV="${ELFLDR_REV:-1647765a3721bb6fd2da9ae23380dcac1aca1c0e}"
+FTPSRV_REV="${FTPSRV_REV:-eb249194fbc8d720eda461697897accac74ee23e}"
+KLOGSRV_REV="${KLOGSRV_REV:-e7c5d38a00e4bce4bc8cc235b2ceebfb982820d6}"
+WEBSRV_REV="${WEBSRV_REV:-991da07c93707ce68efa09dcbbf1b44abf0a16b9}"
+SHSRV_REV="${SHSRV_REV:-d6e155efefbe9552822193c32403f9d6ca2224a0}"
+GDBSRV_REV="${GDBSRV_REV:-9ce5879585c22da2747915edea4460fefadcc101}"
+
 HOST_STATE=""
 REMOTE_HEAD=""
 
@@ -347,7 +356,21 @@ fetch_hde() {
 }
 
 fetch_elfldr() {
-    fetch_latest elfldr "$ELFLDR_REPO" headers/notify.h "${ELFLDR_DIR-}" || return 1
+    if [ -n "${ELFLDR_DIR-}" ] || [ -n "${ELFLDR_LOCAL_DIR-}" ]; then
+        fetch_latest elfldr "$ELFLDR_REPO" headers/notify.h "${ELFLDR_DIR-}" || return 1
+    else
+        if [ -d "$DEPS/elfldr/.git" ] &&
+           [ "$(git -C "$DEPS/elfldr" rev-parse HEAD 2>/dev/null)" != "$ELFLDR_REV" ] &&
+           [ -n "$(git -C "$DEPS/elfldr" status --porcelain --untracked-files=no)" ]; then
+            log_error "elfldr has local changes; set ELFLDR_DIR to preserve them"
+            return 1
+        fi
+        if [ -d "$DEPS/elfldr" ] && [ ! -d "$DEPS/elfldr/.git" ]; then
+            log_error "elfldr is not a Git checkout; set ELFLDR_DIR to use local sources"
+            return 1
+        fi
+        fetch_pinned elfldr "$ELFLDR_REPO" "$ELFLDR_REV" headers/notify.h || return 1
+    fi
 
     if [ -n "${ELFLDR_LOCAL_DIR-}" ]; then
         log_info "Copying the local elfldr from $ELFLDR_LOCAL_DIR"
@@ -379,7 +402,7 @@ local_revision() {
 }
 
 make_service() (
-    name="$1"; url="$2"; makefile="$3"; goal="$4"; destination="$PWD/$5"; source_dir="$6"; deps_mode="$7"
+    name="$1"; url="$2"; makefile="$3"; goal="$4"; destination="$PWD/$5"; source_dir="$6"; deps_mode="$7"; revision="$8"
     temp_dir="$(mktemp -d)" || exit 1
     trap 'rm -rf -- "$temp_dir"' EXIT
 
@@ -391,9 +414,18 @@ make_service() (
         git -C "$temp_dir/source" init -q &&
             git -C "$temp_dir/source" add -A > /dev/null &&
             git -C "$temp_dir/source" -c user.name=build -c user.email=build@localhost commit -q -m "local source" || exit 1
-    elif ! git clone --quiet --depth 1 "$url" "$temp_dir/source"; then
-        log_error "Could not download $url"
-        exit 1
+    else
+        mkdir -p "$temp_dir/source" || exit 1
+        if ! { git -C "$temp_dir/source" init --quiet &&
+               git -C "$temp_dir/source" fetch --quiet --depth 1 "$url" "$revision" &&
+               git -C "$temp_dir/source" checkout --quiet FETCH_HEAD; }; then
+            log_error "Could not download $name revision $revision"
+            exit 1
+        fi
+        if [ "$(git -C "$temp_dir/source" rev-parse HEAD)" != "$revision" ]; then
+            log_error "Unexpected revision for $name"
+            exit 1
+        fi
     fi
 
     make_env=()
@@ -401,7 +433,7 @@ make_service() (
 
     case "$deps_mode" in
         env) make_env=("DEPS_DIR=$DEPS") ;;
-        arg) make_args=("DEPS_DIR=$DEPS") ;;
+        arg) make_args=("DEPS_DIR=$DEPS" "ELFLDR_BIN=$ROOT/$ASSET_DIR/elfldr-ps4.bin") ;;
     esac
 
     env -u MAKEFLAGS -u MFLAGS -u MAKELEVEL "${make_env[@]}" \
@@ -418,11 +450,13 @@ make_service() (
 )
 
 build_service() {
-    local name="$1" repo="$2" makefile="$3" goal="$4" source_dir="${5-}" deps_mode="${6-}"
+    local name="$1" repo="$2" makefile="$3" goal="$4" source_dir="${5-}" deps_mode="${6-}" pinned="${7-}"
     local asset="$ASSET_DIR/$name.elf" url="$DEPS_HOST/$repo.git" revision state
 
     if [ -n "$source_dir" ]; then
         revision="local-$(local_revision "$source_dir")"
+    elif [ -n "$pinned" ]; then
+        revision="$pinned"
     elif remote_head "$url"; then
         revision="$REMOTE_HEAD"
     else
@@ -439,7 +473,7 @@ build_service() {
 
     log_progress "Building $name ${revision:0:12}${source_dir:+ from $source_dir}..."
 
-    if ! make_service "$name" "$url" "$makefile" "$goal" "$asset" "$source_dir" "$deps_mode"; then
+    if ! make_service "$name" "$url" "$makefile" "$goal" "$asset" "$source_dir" "$deps_mode" "$revision"; then
         keep_existing "$asset" "Could not build $name"
         return
     fi
@@ -451,12 +485,12 @@ build_service() {
 build_services() {
     local console="$1"
 
-    build_service ftpsrv "$FTPSRV_REPO" "Makefile.$console" "build/$console/ftpsrv-$console.elf" &&
-        build_service klogsrv "$KLOGSRV_REPO" "Makefile.$console" "build/$console/klogsrv-$console.elf" &&
-        build_service websrv "$WEBSRV_REPO" "Makefile.$console" "build/$console/websrv-$console.elf" "" env &&
-        build_service shsrv "$SHSRV_REPO" "Makefile.$console" "build/$console/shsrv-$console.elf" "${SHSRV_LOCAL_DIR-}" env &&
+    build_service ftpsrv "$FTPSRV_REPO" "Makefile.$console" "build/$console/ftpsrv-$console.elf" "" "" "$FTPSRV_REV" &&
+        build_service klogsrv "$KLOGSRV_REPO" "Makefile.$console" "build/$console/klogsrv-$console.elf" "" "" "$KLOGSRV_REV" &&
+        build_service websrv "$WEBSRV_REPO" "Makefile.$console" "build/$console/websrv-$console.elf" "" env "$WEBSRV_REV" &&
+        build_service shsrv "$SHSRV_REPO" "Makefile.$console" "build/$console/shsrv-$console.elf" "${SHSRV_LOCAL_DIR-}" env "$SHSRV_REV" &&
         build_service rpcsrv "$RPCSRV_REPO" "Makefile.$console" "build/$console/rpcsrv-$console.elf" &&
-        build_service gdbsrv "$GDBSRV_REPO" "Makefile.$console" "build/$console/gdbsrv-$console.elf"
+        build_service gdbsrv "$GDBSRV_REPO" "Makefile.$console" "build/$console/gdbsrv-$console.elf" "" "" "$GDBSRV_REV"
 }
 
 build_elfldr() {
