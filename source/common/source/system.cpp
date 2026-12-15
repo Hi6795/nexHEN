@@ -488,6 +488,18 @@ int notify(const char *format, ...) {
 #ifdef __PROSPERO__
   using json = nlohmann::json;
 
+  // The system can accept a rich toast but silently discard it when its
+  // clock is not synchronized. Use the working legacy API for plain notices.
+  // Interactive notifications still need the rich API to retain their action.
+  if (!action_uri) {
+    notify_request request{};
+    snprintf(request.message, sizeof(request.message) - 2, "%s", message);
+    const int result = sceKernelSendNotificationRequest(
+        0, &request, sizeof(request), 0);
+    if (!result)
+      return 0;
+  }
+
   struct timespec now {};
   char created[32], expires[32];
 
