@@ -36,7 +36,7 @@ extern unsigned power_terminate_hook;
 extern unsigned offline_panel_hook, library_focus_hook, library_area_hook,
     library_add_hook, quick_menu_items_hook, home_where_hook, home_where_old_hook,
     settings_row_hook;
-extern void (*option_add)(MonoObject *, MonoString *, uint64_t, uint64_t,
+extern MonoObject *(*option_add)(MonoObject *, MonoString *, uint64_t, uint64_t,
                           MonoString *, MonoString *);
 
 void sync_debug_gates();
@@ -46,7 +46,7 @@ uint64_t pad_event_detour(uint64_t event, uint64_t b, uint64_t c, uint64_t d,
                           uint64_t e, uint64_t f);
 uint64_t option_quit_detour(MonoObject *factory, MonoString *title);
 uint64_t option_build_detour(MonoObject *factory);
-void option_add_detour(MonoObject *factory, MonoString *label, uint64_t first,
+MonoObject *option_add_detour(MonoObject *factory, MonoString *label, uint64_t first,
                        uint64_t second, MonoString *title, MonoString *uri);
 uint64_t menu_add_detour(MonoObject *manager, MonoObject *element,
                          MonoString *where);
