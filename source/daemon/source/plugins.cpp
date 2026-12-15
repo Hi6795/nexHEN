@@ -500,56 +500,75 @@ static std::string json_title(const std::string &json) {
 }
 
 static const std::vector<installed_title> &installed_titles() {
-  static constexpr const char *root = "/system_data/priv/appmeta/";
+  static constexpr const char *roots[] = {
+      "/system_data/priv/appmeta/",
+      "/system_data/priv/appmeta/external/",
+  };
   static constexpr size_t title_limit = 300;
   static std::vector<installed_title> cache;
-  static time_t stamp = -1;
+  static time_t stamps[2] = {};
+  static bool present[2] = {};
+  static bool initialized = false;
 
-  struct stat st {};
+  bool changed = !initialized;
 
-  if (stat(root, &st)) {
-    cache.clear();
-    return cache;
+  for (size_t i = 0; i < 2; ++i) {
+    struct stat st {};
+    const bool exists = !stat(roots[i], &st) && S_ISDIR(st.st_mode);
+    const time_t stamp = exists ? st.st_mtime : 0;
+    changed |= present[i] != exists || stamps[i] != stamp;
+    present[i] = exists;
+    stamps[i] = stamp;
   }
 
-  if (st.st_mtime == stamp)
+  if (!changed)
     return cache;
 
-  stamp = st.st_mtime;
-  cache.clear();
+  std::map<std::string, std::string> titles;
+  bool complete = true;
 
-  std::vector<std::string> ids;
-
-  list_dir(root, ids);
-
-  for (const std::string &id : ids) {
-    if (!valid_title_id(id) || id.starts_with("NPXS") ||
-        !id.starts_with(game_prefix))
+  for (size_t i = 0; i < 2; ++i) {
+    if (!present[i])
       continue;
 
-    const std::string meta = root + id + "/";
-    std::string name = sfo_text(read_text_file(meta + "param.sfo"), "TITLE");
+    std::vector<std::string> ids;
+    if (!list_dir(roots[i], ids)) {
+      complete = false;
+      continue;
+    }
 
-    if (name.empty())
-      name = json_title(read_text_file(meta + "param.json"));
+    for (const std::string &id : ids) {
+      if (!valid_title_id(id) || id.starts_with("NPXS") ||
+          !id.starts_with(game_prefix))
+        continue;
 
-    for (char &c : name)
-      if ((unsigned char)c < 32)
-        c = ' ';
+      const std::string meta = std::string(roots[i]) + id + "/";
+      std::string name = sfo_text(read_text_file(meta + "param.sfo"), "TITLE");
 
-    name = clean_utf8(name, 80);
+      if (name.empty())
+        name = json_title(read_text_file(meta + "param.json"));
 
+      for (char &c : name)
+        if ((unsigned char)c < 32)
+          c = ' ';
+
+      name = clean_utf8(name, 80);
+      auto [it, inserted] = titles.try_emplace(id, name);
+
+      if (!inserted && it->second.empty())
+        it->second = name;
+    }
+  }
+
+  cache.clear();
+  for (const auto &[id, name] : titles) {
+    if (cache.size() == title_limit)
+      break;
     cache.push_back({id, name});
   }
 
-  std::sort(cache.begin(), cache.end(),
-            [](const installed_title &a, const installed_title &b) {
-              return a.id < b.id;
-            });
-
-  if (cache.size() > title_limit)
-    cache.resize(title_limit);
-
+  // A temporarily unavailable directory must be retried on the next request.
+  initialized = complete;
   return cache;
 }
 
