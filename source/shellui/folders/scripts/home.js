@@ -669,6 +669,8 @@ along with this program; see the file COPYING. If not, see
   }
 
   var surplus = {};
+  // Keep the native limit even after a widened request finishes or is reset.
+  var rowLimits = {};
 
   function folderTitleCount() {
     var count = 0;
@@ -684,6 +686,12 @@ along with this program; see the file COPYING. If not, see
 
     loader.loadMany = function (keys) {
       var extra = folderTitleCount();
+
+      if (Array.isArray(keys))
+        for (var k = 0; k < keys.length; k++)
+          if (keys[k] && typeof keys[k].maxTiles === "number" &&
+              keys[k].maxTiles > 0)
+            rowLimits[keys[k].id] = keys[k].maxTiles;
 
       if (!extra || !Array.isArray(keys)) {
         surplus = {};
@@ -783,6 +791,11 @@ along with this program; see the file COPYING. If not, see
     if (!folders.length) {
       trace("fold|" + space, space + " row: " + list.length +
                                  " tile(s), no folders saved");
+      if (typeof rowLimits[space] === "number") {
+        var limit = Math.max(homeTileLimit(), rowLimits[space]);
+        if (list.length > limit)
+          return fitRow(list.slice(), space, limit);
+      }
       return list;
     }
 
