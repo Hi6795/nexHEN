@@ -46,7 +46,7 @@ along with this program; see the file COPYING. If not, see
 
 unsigned option_quit_hook, option_build_hook, option_add_hook;
 static MonoObject *option_cheats_owner;
-void (*option_add)(MonoObject *, MonoString *, uint64_t, uint64_t, MonoString *,
+MonoObject *(*option_add)(MonoObject *, MonoString *, uint64_t, uint64_t, MonoString *,
                    MonoString *);
 
 static bool game_title(const std::string &id) {
@@ -139,7 +139,7 @@ static bool foreign_option_label(const std::string &label) {
   return lower.find("goldhen") != std::string::npos;
 }
 
-void option_add_detour(MonoObject *factory, MonoString *label, uint64_t first,
+MonoObject *option_add_detour(MonoObject *factory, MonoString *label, uint64_t first,
                        uint64_t second, MonoString *title, MonoString *uri) {
   MonoHookScope active;
 
@@ -147,10 +147,9 @@ void option_add_detour(MonoObject *factory, MonoString *label, uint64_t first,
   const bool foreign = !stopping() && foreign_option_label(text);
 
   if (foreign)
-    return;
+    return nullptr;
 
-  original<void (*)(MonoObject *, MonoString *, uint64_t, uint64_t,
-                    MonoString *, MonoString *)>(option_add_hook)(
+  return original<decltype(option_add)>(option_add_hook)(
       factory, label, first, second, title, uri);
 }
 
