@@ -275,25 +275,38 @@ along with this program; see the file COPYING. If not, see
   }
 
   function fold(source, space) {
-    for (var i = 0; source && i < source.length; i++) {
+    if (!Array.isArray(source)) {
+      delete foldedLists[space];
+      return source;
+    }
+
+    for (var i = 0; i < source.length; i++) {
       if (!source[i]) {
         delete foldedLists[space];
         return source;
       }
     }
 
-    var out = foldList(source, space);
+    // Legacy HomeUI selectors must keep returning the stock row if a
+    // folder transform encounters an unsupported tile or module layout.
+    try {
+      var out = foldList(source, space);
 
-    if (out && out.length) {
-      foldedLists[space] = out;
+      if (out && out.length) {
+        foldedLists[space] = out;
 
-      if (space === SPACE)
-        nudgeHome();
-    } else {
+        if (space === SPACE)
+          nudgeHome();
+      } else {
+        delete foldedLists[space];
+      }
+
+      return out;
+    } catch (e) {
       delete foldedLists[space];
+      log("home row transform failed; keeping stock row: " + e);
+      return source;
     }
-
-    return out;
   }
 
   function nudgeHome() {
