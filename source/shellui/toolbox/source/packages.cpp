@@ -24,6 +24,7 @@ along with this program; see the file COPYING. If not, see
 #include "xml.h"
 
 #include <filesystem>
+#include <limits>
 
 #include "defs.h"
 #include "funcs.h"
@@ -294,19 +295,71 @@ std::string package_count(size_t count) {
   return std::to_string(count) + (count == 1 ? " package" : " packages");
 }
 
+constexpr size_t kPackagePageSize = kMaxRows - 4;
+
+std::string package_page_key(const std::string &source, size_t page) {
+  return page ? source + "_p" + std::to_string(page) : source;
+}
+
+bool package_page_index(const std::string &key, const std::string &source,
+                        size_t &page) {
+  page = 0;
+  if (key == source)
+    return true;
+
+  const std::string prefix = source + "_p";
+  if (!key.starts_with(prefix) || key.size() == prefix.size() ||
+      key[prefix.size()] == '0')
+    return false;
+
+  for (size_t i = prefix.size(); i < key.size(); ++i) {
+    const char digit = key[i];
+    if (digit < '0' || digit > '9')
+      return false;
+    const size_t value = (size_t)(digit - '0');
+    if (page > (std::numeric_limits<size_t>::max() - value) / 10)
+      return false;
+    page = page * 10 + value;
+  }
+  return true;
+}
+
+void append_package_page_link(XMLDocument &doc, XMLElement *list,
+                              const PackageSource &source, size_t page,
+                              const char *title) {
+  const std::string key = package_page_key(source.key, page);
+  XMLElement *row = add_row(doc, list, "link", kPackageSourcePrefix + key,
+                              title, "", source.icon);
+  row->SetAttribute("file", (kPackageSourceFile + key + ".xml").c_str());
+  row->SetAttribute("target_id", (kPackagePagePrefix + key).c_str());
+}
+
 void append_package_source(XMLDocument &doc, XMLElement *list,
-                           const PackageSource &source) {
+                           const PackageSource &source, size_t page) {
 #ifdef __PROSPERO__
   pkg_files.clear();
 #endif
 
   const std::vector<QueueEntry> queue = package_queue();
-  const std::vector<PackageFile> files = source_files(source, package_files());
-  size_t count = 0;
+  std::vector<PackageFile> files = source_files(source, package_files());
+  const size_t total = files.size();
+  files.erase(std::remove_if(files.begin(), files.end(),
+                             [](const PackageFile &file) {
+                               return file.path.size() > 1023;
+                             }), files.end());
+  std::sort(files.begin(), files.end(),
+            [](const PackageFile &a, const PackageFile &b) {
+              return a.path < b.path;
+            });
+  const size_t pages = files.empty() ? 1 :
+      1 + (files.size() - 1) / kPackagePageSize;
+  page = std::min(page, pages - 1);
+  const size_t first = page * kPackagePageSize;
+  const size_t last = first + std::min(kPackagePageSize, files.size() - first);
 
-  if (!files.empty()) {
+  if (total) {
     const std::string what =
-        package_count(files.size()) + " from " + display_dir(source.root);
+        package_count(total) + " from " + display_dir(source.root);
 
     add_row(doc, list, "button", kPackageAllPrefix + source.key, "Install All",
             "Queues " + what, "download_all")
@@ -314,14 +367,12 @@ void append_package_source(XMLDocument &doc, XMLElement *list,
     list->LastChildElement()->SetAttribute("confirm_phrase", kConfirmPhrase);
   }
 
-  for (const PackageFile &file : files) {
-    if (count >= kMaxRows)
-      break;
+  if (page)
+    append_package_page_link(doc, list, source, page - 1, "Previous Page");
 
-    if (file.path.size() > 1023)
-      continue;
-
-    const std::string id = row_id(kPackagePrefix, file.path, count);
+  for (size_t index = first; index < last; ++index) {
+    const PackageFile &file = files[index];
+    const std::string id = row_id(kPackagePrefix, file.path, index);
     std::string detail;
 
     for (const QueueEntry &entry : queue) {
@@ -341,16 +392,19 @@ void append_package_source(XMLDocument &doc, XMLElement *list,
     pkg_files.push_back({id, file_name(file.path), file.path});
 #endif
 
-    count++;
   }
 
-  if (!count)
-    add_label(doc, list, "id_no_pkgs_label", "No packages here");
-  else if (files.size() > count)
+  if (page + 1 < pages)
+    append_package_page_link(doc, list, source, page + 1, "Next Page");
+
+  if (files.empty())
+    add_label(doc, list, "id_no_pkgs_label",
+              total ? "No individually selectable packages" : "No packages here");
+  else if (pages > 1 || total != files.size())
     add_label(doc, list, "id_more_pkgs_label",
-              "Showing " + std::to_string(count) + " of " +
-                  std::to_string(files.size()) +
-                  " · Install All queues every one");
+              "Showing " + std::to_string(first + 1) + "–" +
+                  std::to_string(last) + " of " + std::to_string(files.size()) +
+                  " selectable · Install All queues every one");
 }
 }
 
@@ -440,23 +494,26 @@ std::string package_source_key(const std::string &resource) {
   const size_t from = at + marker.size();
   const std::string key = resource.substr(from, resource.size() - from - 4);
 
-  for (const PackageSource &source : package_sources())
-    if (source.key == key)
+  for (const PackageSource &source : package_sources()) {
+    size_t page;
+    if (package_page_index(key, source.key, page))
       return key;
+  }
 
   return {};
 }
 
 std::string package_source_xml(const std::string &key) {
   for (const PackageSource &source : package_sources()) {
-    if (source.key != key)
+    size_t page;
+    if (!package_page_index(key, source.key, page))
       continue;
 
     XMLDocument doc;
     XMLElement *list = begin_settings_doc(
         doc, (kPackagePagePrefix + key).c_str(), source.title);
 
-    append_package_source(doc, list, source);
+    append_package_source(doc, list, source, page);
 
 #ifdef __ORBIS__
     append_footer(doc, list);
