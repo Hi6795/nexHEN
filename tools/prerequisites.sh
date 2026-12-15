@@ -401,6 +401,31 @@ local_revision() {
     } 2> /dev/null | sha256sum | cut -c1-12
 }
 
+# Issue #18: release GDB client-thread resources after each session.
+# Apply only to the exact upstream call site; do not guess at changed layouts.
+fix_gdbsrv_workers() {
+    python3 - "$1/src/gdb_serve.c" <<'PY'
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+old = "    pthread_create(&trd, NULL, gdb_thread, (void*)(long)connfd);"
+new = "    if (pthread_create(&trd, NULL, gdb_thread, (void*)(long)connfd) != 0)\n      close(connfd);\n    else\n      pthread_detach(trd);"
+if not path.is_file():
+    print("gdbsrv worker fix: source layout not recognized", file=sys.stderr)
+    sys.exit(0)
+text = path.read_text()
+if new in text:
+    sys.exit(0)
+# Match the unguarded standalone statement, not a different call site.
+if text.count("\n" + old + "\n") == 1:
+    path.write_text(text.replace("\n" + old + "\n", "\n" + new + "\n", 1))
+    print("gdbsrv worker fix: detached client threads and failed socket cleanup")
+else:
+    print("gdbsrv worker fix: call site not recognized; source unchanged", file=sys.stderr)
+PY
+}
+
 make_service() (
     name="$1"; url="$2"; makefile="$3"; goal="$4"; destination="$PWD/$5"; source_dir="$6"; deps_mode="$7"; revision="$8"
     temp_dir="$(mktemp -d)" || exit 1
@@ -426,6 +451,10 @@ make_service() (
             log_error "Unexpected revision for $name"
             exit 1
         fi
+    fi
+
+    if [ "$name" = gdbsrv ] && [ "$makefile" = Makefile.ps4 ]; then
+        fix_gdbsrv_workers "$temp_dir/source" || exit 1
     fi
 
     make_env=()
@@ -465,6 +494,9 @@ build_service() {
     fi
 
     state="$revision $(deps_state)"
+    if [ "$name" = gdbsrv ] && [ "$makefile" = Makefile.ps4 ]; then
+        state+=" gdbsrv-worker-lifecycle-v1"
+    fi
 
     if asset_current "$asset" "$state" "$SDK_DIR"; then
         log_info "$name ${revision:0:12} is up to date"
