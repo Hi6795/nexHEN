@@ -158,6 +158,11 @@ static bool stop_service(const service_definition &service,
 static bool start_service(const service_definition &service,
                           std::string &message) {
   if (running(service)) {
+    if (service.id == WEBSRV && !wait_until(service, true)) {
+      message = std::string(service.key) + " is present but did not open port " +
+                std::to_string(service.port);
+      return false;
+    }
     message = std::string(service.key) + " running on port " +
               std::to_string(service.port);
     return true;
