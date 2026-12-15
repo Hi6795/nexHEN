@@ -416,6 +416,7 @@ void create_new_folder(const std::string &text) {
 
   if (folders.size() >= kMaxFolders) {
     hen_log(WARN, "[Folders] No room for a new folder for %s", title.c_str());
+    notify("Folder limit reached (%u folders)", (unsigned)kMaxFolders);
     return;
   }
 
@@ -1010,6 +1011,9 @@ FolderUri handle_folder_uri(const std::string &uri) {
     if (folders.size() < kMaxFolders) {
       folders.push_back({next_name(folders), {title}});
       result = "added to new " + folders.back().name;
+    } else {
+      notify("Folder limit reached (%u folders)", (unsigned)kMaxFolders);
+      return FolderUri::Done;
     }
   } else if (action.starts_with("Remove")) {
     int index = folder_of(folders, title);
