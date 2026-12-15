@@ -86,11 +86,29 @@ bool dce_count(int fd, uint64_t port, uint64_t &count) {
 }
 
 bool same_process(const process_info &a, const process_info &b);
+bool sampleable(const process_info &p, bool attached);
+process_info game_process(int app);
 
 bool cached_count(const process_info &process, uint64_t &count, uint64_t &port,
                   uintptr_t &base) {
   if (cached_fd < 0 || !same_process(cached_process, process))
     return false;
+
+  const process_info current = game_process(process.app_id);
+  if (!same_process(process, current) || !sampleable(current, false)) {
+    drop_cached_fd();
+    return false;
+  }
+
+  // An exec can preserve the PID but replace the video module.
+  uint32_t handle = 0;
+  dynlib_obj_t obj{};
+  if (kernel_dynlib_handle(current.process_id, "libSceVideoOut.sprx", &handle) ||
+      kernel_dynlib_obj(current.process_id, handle, &obj) ||
+      obj.mapbase != cached_base || obj.textsize != 0x18000) {
+    drop_cached_fd();
+    return false;
+  }
 
   if (!dce_count(cached_fd, cached_port, count)) {
     drop_cached_fd();
@@ -148,17 +166,31 @@ bool release_pending_trace() {
 }
 
 process_info game_process(int app) {
-  for (const auto &p : proc_list())
-    if (p.app_id == app && p.tid.starts_with("CUSA"))
-      return p;
+  process_info candidate;
 
-  return {};
+  for (const auto &p : proc_list()) {
+    if (p.app_id != app || !p.tid.starts_with("CUSA"))
+      continue;
+
+    // During an executable handoff the old and new process may overlap.
+    if (candidate.process_id > 0 && !same_process(candidate, p))
+      return {};
+    candidate = p;
+  }
+
+  return candidate;
 }
 
 bool read_count(int app, const process_info &process, uint64_t &count,
                 uint64_t &port, uintptr_t &base, bool &headset,
                 bool headset_only = false) {
   const pid_t pid = process.process_id;
+
+  const process_info before = game_process(app);
+  if (!same_process(process, before) || !sampleable(before)) {
+    errno = ESRCH;
+    return false;
+  }
 
   if (pt_attach(pid)) {
     if (errno == ETIMEDOUT)
@@ -261,27 +293,35 @@ bool read_count(int app, const process_info &process, uint64_t &count,
     return true;
   }();
 
-  if (ok && !headset && !headset_only && dce_fd >= 0) {
-    drop_cached_fd();
-    cached_fd = dce_fd;
-    cached_port = port;
-    cached_base = base;
-    cached_process = process;
-    dce_fd = -1;
-  }
-
   int error = ok ? 0 : (errno ? errno : EIO);
 
-  if (dce_fd >= 0 && close(dce_fd)) {
+  if (pt_detach(pid, 0)) {
+    pending_detach = process;
+
     if (!error)
       error = errno;
 
     ok = false;
   }
 
-  if (pt_detach(pid, 0)) {
-    pending_detach = process;
+  const process_info after = game_process(app);
+  if (ok && (!same_process(process, after) || !sampleable(after))) {
+    error = ESRCH;
+    ok = false;
+  }
 
+  if (ok && !headset && !headset_only && dce_fd >= 0) {
+    drop_cached_fd();
+    cached_fd = dce_fd;
+    cached_port = port;
+    cached_base = base;
+    cached_process = after;
+    dce_fd = -1;
+  } else if (!ok) {
+    drop_cached_fd();
+  }
+
+  if (dce_fd >= 0 && close(dce_fd)) {
     if (!error)
       error = errno;
 
@@ -329,6 +369,7 @@ static void check_headset(int app) {
   if (!same_process(sampled_process, process)) {
     sampled_process = process;
     headset_checked = 0;
+    ready_since = 0;
     headset_shown = false;
     failed = false;
     worker_publish_fps(-1, 0, 0);
@@ -341,7 +382,17 @@ static void check_headset(int app) {
 
   const double now = ts.tv_sec + ts.tv_nsec / 1e9;
 
-  if (!sampleable(process))
+  if (!sampleable(process)) {
+    ready_since = 0;
+    headset_checked = 0;
+    headset_shown = false;
+    worker_publish_fps(-1, 0, 0);
+    return;
+  }
+
+  if (!ready_since)
+    ready_since = now;
+  if (now - ready_since < 2)
     return;
 
   if (!headset_loaded(process.process_id)) {
@@ -439,6 +490,9 @@ void update_fps(unsigned options) {
 
   if (!sampleable(process)) {
     drop_cached_fd();
+    ready_since = 0;
+    previous_time = 0;
+    worker_publish_fps(-1, 0, 0);
     return;
   }
 
@@ -472,7 +526,9 @@ void update_fps(unsigned options) {
               process.process_id, errno);
 
     failed = true;
+    ready_since = 0;
     previous_time = 0;
+    drop_cached_fd();
     worker_publish_fps(-1, 0, 0);
 
     return;
