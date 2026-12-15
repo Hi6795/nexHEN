@@ -233,6 +233,9 @@ static std::string sandbox_view(const std::string &path) {
 
 static bool game_plugin_loaded(const process_info &process,
                                const std::string &path, bool elf) {
+  if (!game_ready(refreshed(process)))
+    return false;
+
 #ifdef __ORBIS__
   if (elf) {
     std::lock_guard<std::mutex> lock(elf_mutex);
@@ -397,14 +400,28 @@ static bool switch_game_plugin(const process_info &process,
   static std::mutex switching;
   std::lock_guard<std::mutex> lock(switching);
 
+  auto ready = [&]() {
+    if (game_ready(refreshed(process)))
+      return true;
+    message = "Application is closing or not ready";
+    return false;
+  };
+
+  if (!ready())
+    return false;
+
   if (elf) {
     if (!enabled) {
       message = "ELF plugins stay loaded until the game closes";
       return false;
     }
 
-    bool loaded = game_plugin_loaded(process, path, elf) ||
-                  inject_game_elf(process, path);
+    bool loaded = game_plugin_loaded(process, path, elf);
+    if (!loaded) {
+      if (!ready())
+        return false;
+      loaded = inject_game_elf(process, path);
+    }
 
     message = loaded ? "1" : elf_failure;
 
@@ -420,6 +437,9 @@ static bool switch_game_plugin(const process_info &process,
     make_plugin_executable(path);
 
     const std::string inside = sandbox_view(path);
+    if (!ready())
+      return false;
+
     const PluginCall call =
         load_plugin(process.process_id, inside.c_str(), plugin_load_timeout_ms);
 
